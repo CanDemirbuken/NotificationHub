@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="NotificationHub.API/NotificationHub.API.csproj" />
+  <Project Path="NotificationHub.Core/NotificationHub.Core.csproj" />
+  <Project Path="NotificationHub.Infrastructure/NotificationHub.Infrastructure.csproj" />
+  <Project Path="NotificationHub.Worker/NotificationHub.Worker.csproj" Id="404a3d6c-c4a8-4b9a-8e5d-e8bfb5aeb636" />
+</Solution>
