@@ -92,7 +92,9 @@ public sealed class NotificationProcessingService(NotificationDbContext context,
         notificationAttempt.CompletedAt = DateTime.UtcNow;
         notificationAttempt.CompletedBy = Environment.MachineName;
 
-        await context.SaveChangesAsync(cancellationToken);
+        using var persistenceTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        await context.SaveChangesAsync(persistenceTokenSource.Token);
 
         logger.LogInformation("Notification {NotificationId} processing completed with status {Status}.", message.NotificationId, notification.Status);
     }

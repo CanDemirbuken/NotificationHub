@@ -11,8 +11,8 @@ public class RabbitMqTopologyInitializer
             type: ExchangeType.Direct,
             durable: true,
             autoDelete: false,
-            arguments: null
-            );
+            arguments: null,
+            cancellationToken: cancellationToken);
 
         await QueueDeclareAsync(channel, RabbitMqTopology.EmailQueue, cancellationToken);
         await QueueDeclareAsync(channel, RabbitMqTopology.SmsQueue, cancellationToken);

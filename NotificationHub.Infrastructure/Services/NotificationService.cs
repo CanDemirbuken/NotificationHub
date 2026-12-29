@@ -51,22 +51,25 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
             notificationMessage,
             cancellationToken);
 
-        var affectedRows = await context.Notifications
-            .Where(n => n.Id == notification.Id &&
-                        n.Status == NotificationStatus.Pending)
+        await context.Notifications
+            .Where(n => n.Id == notification.Id && n.Status == NotificationStatus.Pending)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(n => n.Status, NotificationStatus.Queued),
                 cancellationToken);
 
-        logger.LogInformation(
-            "Notification {NotificationId} status updated to {Status}.",
-            notification.Id,
-            notification.Status);
+        var currentStatus = await context.Notifications
+            .AsNoTracking()
+            .Where(n => n.Id == notification.Id)
+            .Select(n => n.Status)
+            .SingleAsync(cancellationToken);
+
+        logger.LogInformation("Notification {NotificationId} created with status {Status}.",
+            notification.Id, currentStatus);
 
         return new CreateNotificationResponse
         {
             Id = notification.Id,
-            Status = notification.Status,
+            Status = currentStatus,
             CreatedAt = notification.CreatedAt
         };
     }
