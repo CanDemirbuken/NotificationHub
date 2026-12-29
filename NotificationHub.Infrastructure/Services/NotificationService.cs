@@ -51,9 +51,12 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
             notificationMessage,
             cancellationToken);
 
-        notification.Status = NotificationStatus.Queued;
-
-        await context.SaveChangesAsync(cancellationToken);
+        var affectedRows = await context.Notifications
+            .Where(n => n.Id == notification.Id &&
+                        n.Status == NotificationStatus.Pending)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(n => n.Status, NotificationStatus.Queued),
+                cancellationToken);
 
         logger.LogInformation(
             "Notification {NotificationId} status updated to {Status}.",

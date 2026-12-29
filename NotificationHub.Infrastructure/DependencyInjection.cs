@@ -5,6 +5,7 @@ using NotificationHub.Core.Interfaces;
 using NotificationHub.Infrastructure.Configurations;
 using NotificationHub.Infrastructure.Messaging;
 using NotificationHub.Infrastructure.Persistence;
+using NotificationHub.Infrastructure.Senders;
 using NotificationHub.Infrastructure.Services;
 using RabbitMQ.Client;
 
@@ -22,7 +23,14 @@ public static class DependencyInjection
         services.AddSingleton<RabbitMqTopologyInitializer>();
         services.AddSingleton<IRabbitMqConnectionManager, RabbitMqConnectionManager>();
         services.AddSingleton<INotificationPublisher, RabbitMqNotificationPublisher>();
+
         services.AddScoped<INotificationService, NotificationService>();
+
+        services.AddSingleton<INotificationSender, EmailSender>();
+        services.AddSingleton<INotificationSender, SmsSender>();
+        services.AddSingleton<INotificationSender, PushSender>();
+
+        services.AddScoped<INotificationProcessingService, NotificationProcessingService>();
 
         return services;
     }
