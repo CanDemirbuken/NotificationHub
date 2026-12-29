@@ -2,7 +2,7 @@
 
 NotificationHub is a message-driven notification system built with .NET 10, RabbitMQ, SQL Server, and Entity Framework Core.
 
-The project demonstrates asynchronous notification processing, message-oriented architecture, and reliable messaging patterns using the native RabbitMQ .NET client.
+The project demonstrates asynchronous notification processing, message-oriented architecture, concurrent message consumption, and messaging reliability patterns using the native RabbitMQ .NET client.
 
 NotificationHub supports three notification types:
 
@@ -10,7 +10,7 @@ NotificationHub supports three notification types:
 - SMS
 - Push Notification
 
-The project is designed as a hands-on learning and portfolio project focused on RabbitMQ and backend software architecture. Notification delivery will be simulated without integrating external providers.
+The project is designed as a hands-on learning and portfolio project focused on RabbitMQ and backend software architecture. Notification delivery is simulated without integrating external providers.
 
 ## Technology Stack
 
@@ -24,6 +24,7 @@ The project is designed as a hands-on learning and portfolio project focused on 
 - Entity Framework Core (Code First)
 - Swagger / OpenAPI
 - Dependency Injection
+- Microsoft.Extensions.Logging
 
 ## Solution Structure
 
@@ -38,9 +39,9 @@ NotificationHub
 | Project | Responsibility |
 |---|---|
 | NotificationHub.API | REST API and notification management endpoints |
-| NotificationHub.Core | Domain entities, enums, interfaces, DTOs, and message contracts |
-| NotificationHub.Infrastructure | Database persistence, RabbitMQ infrastructure, and service implementations |
-| NotificationHub.Worker | Background message consumption and notification processing |
+| NotificationHub.Core | Domain entities, enums, interfaces, DTOs, exceptions, and message contracts |
+| NotificationHub.Infrastructure | Database persistence, RabbitMQ infrastructure, notification senders, and service implementations |
+| NotificationHub.Worker | Consumer orchestration, background message consumption, and worker lifecycle management |
 
 ## Architecture
 
@@ -59,19 +60,28 @@ flowchart TD
     Exchange -->|sms| SQ[SMS Queue]
     Exchange -->|push| PQ[Push Queue]
 
-    EQ -.-> EC[Email Consumer]
-    SQ -.-> SC[SMS Consumer]
-    PQ -.-> PC[Push Consumer]
+    EQ --> EC[Email Consumer]
+    SQ --> SC[SMS Consumer]
+    PQ --> PC[Push Consumer]
 
-    EC -.-> Worker[NotificationHub.Worker]
-    SC -.-> Worker
-    PC -.-> Worker
+    Worker[NotificationHub.Worker] -.->|Manages| EC
+    Worker -.->|Manages| SC
+    Worker -.->|Manages| PC
 
-    Worker -.-> DB
+    EC --> Processing[Notification Processing Service]
+    SC --> Processing
+    PC --> Processing
+
+    Processing --> DB
+
+    Processing --> ES[Email Sender]
+    Processing --> SS[SMS Sender]
+    Processing --> PS[Push Sender]
 ```
 
-Solid connections represent implemented components.
-Dashed connections represent planned consumer functionality.
+The API accepts notification requests, persists notification records, and publishes messages to RabbitMQ.
+
+The Worker consumes messages asynchronously, executes the appropriate notification sender, records processing attempts, and acknowledges processed messages.
 
 ## RabbitMQ Topology
 
@@ -91,7 +101,7 @@ NotificationHub uses a durable direct exchange to route notification messages to
 
 - Durable exchange and queues
 - Persistent messages
-- JSON message serialization
+- JSON message serialization and deserialization
 - Full payload message contracts
 - Shared topology initialization
 - Centralized connection management
@@ -99,6 +109,149 @@ NotificationHub uses a durable direct exchange to route notification messages to
 - Automatic connection recovery
 - Independent publishing channels
 - Asynchronous message publishing
+- Asynchronous event-driven message consumption
+- Independent consumer channels
+- Manual message acknowledgements
+- Negative acknowledgements and message requeueing
+- Prefetch configuration
+- Concurrent notification processing
+- Message validation and exception classification
+- Cooperative cancellation and graceful shutdown
+
+## Consumer Architecture
+
+NotificationHub uses a single Worker Service to manage three independent RabbitMQ consumer instances.
+
+Each consumer has a dedicated channel while sharing a single RabbitMQ connection within the Worker process.
+
+```mermaid
+flowchart TD
+    Worker[NotificationWorker]
+    CM[RabbitMQ Connection Manager]
+    Connection[Shared RabbitMQ Connection]
+
+    Worker --> CM
+    CM --> Connection
+
+    Connection --> C1[Email Channel]
+    Connection --> C2[SMS Channel]
+    Connection --> C3[Push Channel]
+
+    C1 --> EC[Email Consumer]
+    C2 --> SC[SMS Consumer]
+    C3 --> PC[Push Consumer]
+
+    EC --> EQ[email.queue]
+    SC --> SQ[sms.queue]
+    PC --> PQ[push.queue]
+```
+
+| Configuration | Value |
+|---|---|
+| Worker Services | 1 |
+| RabbitMQ Connections per Worker | 1 |
+| Consumer Instances | 3 |
+| Consumer Channels | 3 |
+| Prefetch Count per Consumer | 1 |
+| Automatic Acknowledgement | Disabled |
+| Graceful Shutdown Budget | 30 seconds |
+| Host Shutdown Timeout | 45 seconds |
+
+Each consumer processes messages sequentially within its own channel, while Email, SMS, and Push consumers operate independently and concurrently.
+
+### Consumer Responsibilities
+
+- Channel creation and lifecycle management
+- Queue subscription
+- Message deserialization and validation
+- Per-message dependency injection scope creation
+- Notification processing service resolution
+- Manual ACK/NACK management
+- Exception and cancellation handling
+- Resource cleanup
+
+## Message Processing
+
+The notification processing service manages the notification lifecycle and delegates delivery to the appropriate sender implementation.
+
+```mermaid
+flowchart TD
+    A[Receive Message] --> B[Deserialize Message]
+    B --> C[Validate Message]
+    C --> D[Create DI Scope]
+    D --> E[Load Notification]
+    E --> F{Already Processed?}
+
+    F -->|Yes| ACK[ACK Message]
+    F -->|No| G[Create or Reuse Attempt]
+
+    G --> H[Set Status to Processing]
+    H --> I[Persist Processing State]
+    I --> J[Execute Notification Sender]
+
+    J -->|Success| K[Set Status to Succeeded]
+    J -->|Failure| L[Set Status to Failed]
+
+    K --> M[Persist Attempt Result]
+    L --> M
+
+    M --> ACK
+```
+
+### Notification Senders
+
+All notification senders implement a common `INotificationSender` interface.
+
+| Sender | Delivery Type | Simulated Duration |
+|---|---|---:|
+| EmailSender | Email | 1000 ms |
+| SmsSender | SMS | 500 ms |
+| PushSender | Push | 250 ms |
+
+Sender implementations are independent of RabbitMQ and database persistence.
+
+### Message Acknowledgement Strategy
+
+| Scenario | Consumer Behaviour |
+|---|---|
+| Successful notification processing | ACK |
+| Delivery failure successfully persisted | ACK |
+| Previously processed message | ACK |
+| Invalid JSON | NACK without requeue |
+| Invalid notification message | NACK without requeue |
+| Unexpected processing error | NACK with requeue |
+| Cancelled message processing | Leave unacknowledged |
+
+Messages are acknowledged only after the processing service completes successfully.
+
+A notification delivery failure is considered a processed message when its failure result has been successfully persisted.
+
+Controlled retry and dead-letter handling will be introduced in the next development milestone.
+
+### Basic Idempotency and Redelivery
+
+NotificationHub currently implements basic duplicate processing protection:
+
+- Successfully completed notifications are not processed again.
+- Previously completed attempts are not executed again.
+- Incomplete attempts are reused when messages are redelivered.
+- RabbitMQ redelivery does not increase the application-level retry count.
+- A unique database index prevents duplicate attempt records for the same notification and retry count.
+
+These mechanisms provide basic duplicate processing protection but do not guarantee exactly-once notification delivery.
+
+### Graceful Shutdown
+
+The Worker implements cooperative graceful shutdown to reduce interruption of active message processing.
+
+- Stop accepting new messages.
+- Allow active message processing to complete.
+- Apply a shared 30-second graceful shutdown budget.
+- Request cancellation when the shutdown deadline is reached.
+- Dispose consumer channels and release resources.
+- Allow unacknowledged messages to become eligible for redelivery when their channels close.
+
+The shutdown budget is cooperative and does not guarantee that unresponsive operations will terminate within 30 seconds.
 
 ## Database Design
 
@@ -139,20 +292,42 @@ erDiagram
     }
 ```
 
+### Database Constraints and Indexes
+
+- Primary key on Notifications.Id
+- Primary key on NotificationAttempts.Id
+- Foreign key relationship between Notifications and NotificationAttempts
+- Composite index on notification status and creation date
+- Unique composite index on NotificationId and RetryCount
+- Nullable attempt result and completion fields for incomplete processing attempts
+- UTC timestamps for notification and attempt tracking
+
 ## Notification Lifecycle
 
-The target notification lifecycle consists of the following statuses:
+| Status | Value | Description | Implementation |
+|---|---:|---|---|
+| Pending | 0 | Notification created in the database | Implemented |
+| Queued | 1 | Publisher operation completed | Implemented |
+| Processing | 2 | Notification is being processed | Implemented |
+| Succeeded | 3 | Notification successfully processed | Implemented |
+| Retrying | 4 | Notification is waiting for another attempt | Planned |
+| Failed | 5 | Notification processing failed | Implemented |
 
-| Status | Value | Description |
-|---|---:|---|
-| Pending | 0 | Notification created in the database |
-| Queued | 1 | Publisher operation completed |
-| Processing | 2 | Notification is being processed |
-| Succeeded | 3 | Notification successfully processed |
-| Retrying | 4 | Notification is waiting for another attempt |
-| Failed | 5 | Notification processing failed |
+```mermaid
+stateDiagram-v2
+    [*] --> Pending
+    Pending --> Queued
+    Pending --> Processing
+    Queued --> Processing
+    Processing --> Succeeded
+    Processing --> Failed
+    Succeeded --> [*]
+    Failed --> [*]
+```
 
-Currently, the Pending and Queued transitions are implemented. Remaining transitions will be introduced during consumer and retry development.
+The current lifecycle supports notification creation, asynchronous publishing, processing, successful completion, and failure tracking.
+
+Retrying transitions will be introduced during M04.
 
 ## API Endpoints
 
@@ -201,6 +376,7 @@ Currently, the Pending and Queued transitions are implemented. Remaining transit
 - SQL Server
 - RabbitMQ Server
 - Erlang/OTP compatible with the installed RabbitMQ version
+- Entity Framework Core CLI tools
 - Visual Studio or another .NET-compatible IDE
 
 ### Installation
@@ -218,7 +394,7 @@ Restore dependencies:
 dotnet restore
 ```
 
-Configure the SQL Server connection string and RabbitMQ settings in the application configuration files.
+Configure the SQL Server connection string and RabbitMQ settings in the API and Worker application configuration files.
 
 Apply database migrations:
 
@@ -226,13 +402,21 @@ Apply database migrations:
 dotnet ef database update --project NotificationHub.Infrastructure --startup-project NotificationHub.API
 ```
 
-Run the API:
+### Running the Application
+
+Start the API:
 
 ```bash
 dotnet run --project NotificationHub.API
 ```
 
-Open Swagger using the application URL displayed in the terminal.
+Start the Worker in a separate terminal:
+
+```bash
+dotnet run --project NotificationHub.Worker
+```
+
+Open Swagger using the application URL displayed in the API terminal.
 
 RabbitMQ Management UI:
 
@@ -241,6 +425,39 @@ http://localhost:15672
 ```
 
 The RabbitMQ Management plugin must be enabled.
+
+The API and Worker initialize the shared RabbitMQ topology independently, allowing either application to start first.
+
+### Testing the Application
+
+1. Start SQL Server and RabbitMQ.
+2. Start the API and Worker applications.
+3. Create a notification using Swagger.
+4. Observe the Worker processing logs.
+5. Retrieve notification details using the GET endpoint.
+6. Verify notification status and attempt records.
+7. Monitor queues and consumers using RabbitMQ Management.
+
+## Integration Verification
+
+Manual integration verification has been performed for the following scenarios:
+
+| Scenario | Result |
+|---|---|
+| Notification creation and publishing | Passed |
+| Email notification processing | Passed |
+| SMS notification processing | Passed |
+| Push notification processing | Passed |
+| Concurrent notification processing | Passed |
+| Notification status persistence | Passed |
+| Notification attempt tracking | Passed |
+| Live API-to-Worker processing | Passed |
+| Incomplete attempt reuse | Passed |
+| Message redelivery | Passed |
+| Idle worker shutdown | Passed |
+| Active processing completion during shutdown | Database result verified |
+
+Automated integration tests and comprehensive failure scenario testing are planned for later milestones.
 
 ## Development Roadmap
 
@@ -265,15 +482,23 @@ The RabbitMQ Management plugin must be enabled.
 
 ### M03 - RabbitMQ Consumer
 
-- [ ] Consumer architecture
-- [ ] Notification sender interface
-- [ ] Email, SMS, and Push sender implementations
-- [ ] Notification processing service
-- [ ] RabbitMQ consumer implementation
-- [ ] Manual acknowledgements
-- [ ] Prefetch configuration
-- [ ] Worker lifecycle management
-- [ ] Integration verification
+- [x] Consumer architecture
+- [x] Notification sender interface
+- [x] Email, SMS, and Push sender implementations
+- [x] Notification processing service
+- [x] RabbitMQ consumer implementation
+- [x] Message deserialization and validation
+- [x] Custom exception handling
+- [x] Per-message dependency injection scopes
+- [x] Manual acknowledgements
+- [x] Prefetch configuration
+- [x] Basic idempotency protection
+- [x] Incomplete attempt reuse
+- [x] Cancellation handling
+- [x] Consumer channel lifecycle management
+- [x] Worker lifecycle management
+- [x] Basic graceful shutdown
+- [x] Functional integration verification
 
 ### M04 - Retry & Dead Letter Queue
 
@@ -287,18 +512,19 @@ The RabbitMQ Management plugin must be enabled.
 ### M05 - Message Reliability
 
 - [ ] Publisher confirms
-- [ ] Idempotent message processing
-- [ ] Duplicate message handling
+- [ ] Advanced idempotent message processing
+- [ ] Concurrent duplicate message handling
 - [ ] Database and message broker consistency
 - [ ] Transactional Outbox pattern evaluation
 - [ ] Connection failure handling
-- [ ] Graceful shutdown
+- [ ] ACK/NACK failure recovery
+- [ ] Graceful shutdown hardening
 
 ### M06 - Monitoring & Testing
 
 - [ ] Structured logging with Serilog
 - [ ] Unit testing with xUnit
-- [ ] Integration testing
+- [ ] Automated integration testing
 - [ ] Failure scenario testing
 - [ ] Performance evaluation
 
@@ -318,6 +544,7 @@ The RabbitMQ Management plugin must be enabled.
 - Dependency Inversion
 - Thin Controllers
 - Asynchronous Programming
+- Explicit Resource Ownership
 - KISS
 - YAGNI
 
@@ -325,11 +552,28 @@ The RabbitMQ Management plugin must be enabled.
 
 **Under Active Development**
 
-The producer-side implementation is complete and initial integration tests have been performed successfully.
+**Completed Milestones:** 3 / 7
 
-The next development milestone is RabbitMQ Consumer implementation.
+The producer and consumer implementations are complete within the current functional scope.
 
-Publisher confirms, retry mechanisms, idempotency, and database-message broker consistency are not yet implemented. The current implementation does not guarantee reliable end-to-end message delivery.
+NotificationHub supports asynchronous notification publishing, concurrent message consumption, simulated notification delivery, notification lifecycle management, processing attempt tracking, manual acknowledgements, basic idempotency protection, and cooperative graceful shutdown.
+
+The next development milestone is **M04 - Retry & Dead Letter Queue**.
+
+### Current Limitations
+
+- Notification delivery is simulated.
+- Publisher confirms are not yet implemented.
+- Controlled retry and dead-letter queues are not yet implemented.
+- Invalid messages rejected without requeue are discarded.
+- Unexpected processing failures may cause repeated immediate redelivery.
+- Database and message broker consistency is not guaranteed.
+- Basic idempotency does not guarantee exactly-once delivery.
+- ACK/NACK failure recovery requires further development.
+- Graceful shutdown requires additional failure and timeout testing.
+- Automated test coverage is not yet implemented.
+
+The current implementation demonstrates functional asynchronous notification processing but does not guarantee reliable end-to-end message delivery under all failure conditions.
 
 ## Author
 
