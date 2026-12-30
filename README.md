@@ -199,7 +199,7 @@ flowchart LR
 - Concurrent notification processing
 - Message validation and exception classification
 - Delayed retries using TTL and dead letter exchanges
-- Configurable retry behaviour through application policies
+- Explicit retry limits through an application-level retry policy
 - Dedicated dead letter queues
 - Manual notification retry
 - Retry cycle tracking
@@ -323,6 +323,10 @@ flowchart TD
 
     RP -->|Publish Operation Completed| ACK
     RP -->|Publish Error| REQUEUE[NACK with Requeue]
+    D -->|Infrastructure Failure| REQUEUE
+    G -->|Infrastructure Failure| REQUEUE
+    J -->|Infrastructure Failure| REQUEUE
+    P -->|Infrastructure Failure| REQUEUE
 
     DLQ --> DEAD[Dead Letter Queue]
 ```
@@ -368,7 +372,7 @@ The retry policy allows a maximum of three automatic retries after the initial p
 | Second Retry | 2 | 30 seconds |
 | Third Retry | 3 | 60 seconds |
 
-Each retry cycle supports a maximum of four processing attempts.
+Each retry cycle supports a maximum of four distinct attempt records. Infrastructure failures and message redelivery may cause the sender to execute more than once for the same attempt.
 
 The configured cumulative retry delay is 100 seconds, excluding processing time, queue waiting time, and broker scheduling overhead.
 
@@ -524,14 +528,12 @@ flowchart TD
     C -->|Yes| D{Status is Failed?}
 
     D -->|No| CF[409 Conflict]
-    D -->|Yes| E[Conditional Atomic Database Update]
+    D -->|Yes| E[Atomic Conditional Update: Increment CurrentRetryCycle and Set Pending]
 
     E --> F{Affected Rows}
 
     F -->|0| CF
-    F -->|1| G[Increment CurrentRetryCycle and Set Pending]
-
-    G --> H[Create Message with New RetryCycle]
+    F -->|1| H[Create Message with New RetryCycle]
     H --> I[Set RetryCount to 0]
     I --> J[Publish to Main Exchange]
 
@@ -623,7 +625,7 @@ The Worker implements cooperative graceful shutdown to reduce interruption of ac
 
 Completed delivery results are persisted using a separate, bounded cancellation token to reduce the risk of losing completed attempt results during application shutdown.
 
-The shutdown budget is cooperative and does not guarantee that unresponsive operations will terminate within 30 seconds.
+The shutdown budget is cooperative and does not guarantee that unresponsive operations will terminate within 30 seconds or that all cleanup will finish within the 45-second host shutdown timeout.
 
 ## Database Design
 
@@ -678,6 +680,14 @@ erDiagram
 - UTC timestamps for notification and attempt tracking
 
 The composite unique index allows retry counts to restart from zero during each manual retry cycle without conflicting with historical attempts.
+
+### Migration Rollback Limitation
+
+The AddNotificationRetryCycle migration preserves existing notification and attempt records when applied.
+
+Rolling back this migration may fail if multiple retry cycles contain identical retry counts for the same notification, because the previous unique index cannot represent these records.
+
+A controlled rollback strategy is required once multiple retry cycles exist. Historical attempt records must not be deleted automatically to satisfy the previous schema.
 
 ## Notification Lifecycle
 
@@ -944,9 +954,9 @@ This provides concurrent processing without introducing separate deployment unit
 
 ### Full Payload Message Contracts
 
-Messages contain the notification content and recipient information required for delivery.
+Messages contain a snapshot of the notification content and recipient information required for delivery.
 
-The Worker does not need to retrieve notification content from SQL Server before invoking the sender, although it still requires database access for lifecycle management and attempt tracking.
+The sender uses the message payload rather than the persisted notification content. The Worker still loads the notification record from SQL Server for lifecycle management, retry cycle validation, and attempt tracking.
 
 **Trade-off:** Message payloads are larger and contain notification data that must be protected through appropriate broker access controls and retention policies.
 
@@ -1043,6 +1053,14 @@ This keeps persistence operations explicit and avoids unnecessary architectural 
 Publisher confirms, transactional outbox, advanced idempotency, and infrastructure recovery are intentionally addressed in a dedicated reliability milestone.
 
 **Trade-off:** The current implementation demonstrates functional retry and dead letter patterns but does not yet provide production-grade end-to-end delivery guarantees.
+
+### Independent Post-Commit Cancellation
+
+After the initial notification creation or manual retry state transition is persisted, RabbitMQ publishing and the subsequent conditional status update use an independent cancellation token with a shared 10-second timeout. Response projection remains tied to the HTTP request token.
+
+This prevents HTTP request cancellation from directly interrupting post-commit operations.
+
+**Trade-off:** Processing may continue briefly after the client disconnects. The shared timeout may also expire before both operations complete. This approach reduces cancellation-related consistency risks but does not replace transactional messaging or the Transactional Outbox pattern.
 
 ## Development Roadmap
 
@@ -1153,7 +1171,10 @@ Publisher confirms, transactional outbox, advanced idempotency, and infrastructu
 - [x] Atomic manual retry state transition
 - [x] Manual retry conflict handling
 - [x] Manual retry API endpoint
-- [ ] Comprehensive code review
+- [x] External static code and architecture review
+- [x] Independent post-commit cancellation for creation and manual retry
+- [x] README corrections and documented limitations
+- [ ] Build verification and final review closure
 
 #### M04.7 - Failure Simulation
 
@@ -1227,6 +1248,8 @@ Publisher confirms, transactional outbox, advanced idempotency, and infrastructu
 
 **Completed Milestones:** 3 / 7
 
+**M03.8 Status:** M03 functional implementation completed; deferred stabilization and regression verification items remain open.
+
 **Current Milestone:** M04 - Retry & Dead Letter Queue
 
 **Current Phase:** M04.6.7 - Code Review
@@ -1250,7 +1273,7 @@ NotificationHub currently implements:
 - Atomic manual retry state transitions
 - Cooperative graceful shutdown
 
-The retry and dead letter topology has undergone basic verification. Comprehensive code review, failure simulation, and end-to-end verification of the new retry implementation remain in progress.
+The retry and dead letter topology has undergone basic verification. An external static code and architecture review has been completed, with minor fixes identified. Build verification, final review closure, failure simulation, and end-to-end verification of the new retry implementation remain pending.
 
 ### Current Limitations
 
@@ -1265,6 +1288,9 @@ The retry and dead letter topology has undergone basic verification. Comprehensi
 - Basic idempotency does not guarantee exactly-once delivery.
 - Concurrent processing across multiple Worker instances requires additional protection.
 - Infrastructure failures may cause repeated immediate redelivery.
+- If persisting a delivery result fails, the sender may execute repeatedly without an application-level delay or retry limit.
+- Notifications stuck in Pending or Retrying cannot currently be recovered through the API.
+- Rolling back the retry cycle migration may fail when historical attempts exist across multiple retry cycles.
 - Consumer lifecycle recovery requires further development.
 - Classic queue dead letter routing does not guarantee reliable transfer under all broker failure conditions.
 - Dead letter messages require operational inspection and retention management.
