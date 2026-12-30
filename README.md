@@ -345,6 +345,28 @@ All notification senders implement a common `INotificationSender` interface.
 
 Sender implementations are independent of RabbitMQ and database persistence.
 
+### Development-Only Failure Simulation
+
+All three senders support controlled delivery failures in the Development environment. The sender checks `IHostEnvironment.IsDevelopment()` after its simulated delivery delay and before reporting success. `Microsoft.Extensions.Hosting.Abstractions` provides the environment abstraction.
+
+Outside Development, recipient-based failure injection is disabled. Delivery remains simulated; no external notification provider is called in any environment.
+
+The following recipient values are documented for the implemented Email scenarios and the verified SMS and Push scenarios:
+
+| Scenario | Email recipient | SMS recipient | Push recipient |
+|---|---|---|---|
+| Successful delivery | `success@example.com` | — | — |
+| Transient failure once | `retry-once@example.com` | `+905550000001` | — |
+| Transient failure twice | `retry-twice@example.com` | — | `retry-twice` |
+| Persistent transient failure | `transient@example.com` | `+905550000003` | `transient` |
+| Permanent failure | `permanent@example.com` | — | `permanent` |
+| Unexpected sender failure | `unexpected@example.com` | — | — |
+| Manual retry recovery | `manual-retry@example.com` | — | — |
+
+A dash indicates a recipient mapping not documented here, not an unsupported scenario. The sender implementations are the source of truth for all simulation mappings.
+
+Retry-once and retry-twice scenarios use `RetryCount` to determine when delivery succeeds. The persistent transient scenario exhausts the automatic retry policy. The Email manual retry scenario fails permanently in cycle zero and succeeds in subsequent cycles.
+
 ### Exception Classification
 
 | Exception | Responsibility | Behaviour |
@@ -883,7 +905,27 @@ The API and Worker initialize the shared RabbitMQ topology independently, allowi
 9. Use the manual retry endpoint for notifications in the Failed status.
 10. Verify that historical attempts remain available after a new retry cycle is initiated.
 
-Comprehensive failure simulation and end-to-end retry verification are currently under development.
+### Running Failure Simulation Tests
+
+Start the Worker in Development explicitly (PowerShell):
+
+```powershell
+$env:DOTNET_ENVIRONMENT = "Development"
+dotnet run --project NotificationHub.Worker --no-launch-profile
+```
+
+Verify that the Worker logs `Hosting environment: Development`. Use the recipient values in the Development-Only Failure Simulation section with the corresponding notification type in Swagger.
+
+To verify that failure injection is disabled, stop the Worker and restart it with:
+
+```powershell
+$env:DOTNET_ENVIRONMENT = "Production"
+dotnet run --project NotificationHub.Worker --no-launch-profile
+```
+
+The `--no-launch-profile` option prevents launch profile environment settings from overriding the shell setting. Verify the environment in the Worker logs. This is a local environment-mode test, not a production deployment.
+
+When publishing test messages directly through RabbitMQ Management, use the PascalCase property names of `NotificationMessage` (for example, `NotificationId`, `Type`, `Recipient`, `Content`, `RetryCycle`, and `RetryCount`). The consumer uses the native JSON contract; Swagger request JSON uses camelCase.
 
 ## Integration Verification
 
@@ -908,29 +950,38 @@ Manual integration verification was performed during the producer and consumer d
 
 ### Retry and Dead Letter Verification
 
+Manual integration verification completed during M04 on December 30, 2026.
+
 | Scenario | Result |
 |---|---|
-| Declaration of three notification exchanges | Passed |
-| Declaration of fifteen notification queues | Passed |
-| Retry queue TTL configuration | Configuration verified |
-| Main queue dead letter configuration | Configuration verified |
+| Declaration of three exchanges and fifteen queues | Passed |
+| Retry TTL and main queue dead letter configuration | Verified |
 | Email 10-second retry queue expiration and routing | Passed |
-| Email main queue rejection and dead letter routing | Passed |
 | Retry cycle database migration | Completed |
-| Transient delivery failure recovery | Pending verification |
-| Permanent delivery failure handling | Pending verification |
-| Maximum retry count enforcement | Pending verification |
-| Complete automatic retry lifecycle | Pending verification |
-| Manual retry API execution | Pending verification |
-| Concurrent manual retry requests | Pending verification |
-| Historical attempt preservation | Pending verification |
-| Outdated retry cycle handling | Pending verification |
-| Invalid future retry cycle handling | Pending verification |
-| Invalid message dead letter handling | Pending verification |
-| Retry publishing failure handling | Pending verification |
-| Full producer and consumer regression verification | Pending verification |
+| Email retry-once and retry-twice | Passed; two and three attempts respectively |
+| Email retry exhaustion | Passed; four failed attempts and DLQ routing |
+| Email retry delays | Passed; approximately 10, 30 and 60 seconds |
+| Email permanent and unexpected failure | Passed (developer-confirmed) |
+| SMS automatic retry | Passed; two attempts |
+| Push automatic retry | Passed; three attempts with 10/30-second delays |
+| SMS and Push permanent failure | DLQ routing verified for both; Push attempt details verified |
+| Manual retry and historical attempt preservation | Passed |
+| Manual retry of a successful notification | HTTP 409 verified |
+| Concurrent manual retry | One HTTP 202 and one HTTP 409 from the atomic update guard; one new cycle and attempt |
+| Manual retry of a nonexistent notification | HTTP 404 verified |
+| Outdated retry cycle | Skip and ACK verified in Worker logs; existing attempts and DLQ count unchanged |
+| Invalid JSON and invalid message routing | DLQ routing verified; initial individual validation branches not isolated |
+| Missing notification record | Expected exception and rejection without requeue verified |
+| Future retry cycle | Expected exception and rejection without requeue verified |
+| Invalid retry count | Expected exception and rejection without requeue verified |
+| Notification type mismatch | Expected exception and rejection without requeue verified |
+| Production environment failure injection disabled | Passed for all three senders; one successful attempt each, cycle/count zero |
+| Solution build and Git diff check | Passed |
+| External static code and architecture review | Approved with minor fixes; no M04 code closure blockers reported |
 
-Automated integration tests and comprehensive reliability testing are planned for later milestones.
+The four targeted invalid-message tests increased the Email DLQ count from 9 to 13. Their expected exception messages and `Requeue: False` were verified individually using Worker logs and PascalCase payloads. Database attempt counts were not independently queried for these four tests.
+
+The review was static; build and runtime verification were performed separately by the developer. These are manual functional checks, not automated integration tests or proof of production-grade reliability. Full regression verification, retry publishing failures, broker outages, multi-worker races, and other infrastructure failure scenarios remain open for later milestones.
 
 ## Architectural Decisions & Trade-offs
 
@@ -1062,6 +1113,12 @@ This prevents HTTP request cancellation from directly interrupting post-commit o
 
 **Trade-off:** Processing may continue briefly after the client disconnects. The shared timeout may also expire before both operations complete. This approach reduces cancellation-related consistency risks but does not replace transactional messaging or the Transactional Outbox pattern.
 
+### Development-Only Failure Injection
+
+Recipient-based simulation makes retry, terminal failure, and manual recovery scenarios reproducible without external providers or additional API endpoints.
+
+**Trade-off:** Test-specific recipient mappings reside in the simulated senders and require explicit Development environment selection. This mechanism is intended for the current portfolio scope, not real provider integration.
+
 ## Development Roadmap
 
 ### M01 - Architecture & Project Setup
@@ -1174,24 +1231,32 @@ This prevents HTTP request cancellation from directly interrupting post-commit o
 - [x] External static code and architecture review
 - [x] Independent post-commit cancellation for creation and manual retry
 - [x] README corrections and documented limitations
-- [ ] Build verification and final review closure
+- [x] Build verification and final review closure
 
 #### M04.7 - Failure Simulation
 
-- [ ] Transient failure simulation
-- [ ] Permanent failure simulation
-- [ ] Retry exhaustion simulation
-- [ ] Successful delivery after retry
+- [x] Development-only failure simulation strategy
+- [x] EmailSender failure simulation
+- [x] Successful delivery after retry
+- [x] Retry exhaustion simulation
+- [x] Permanent and unexpected failure simulation
+- [x] Manual retry simulation
+- [x] SMS and Push failure simulation
+- [x] Code review and build verification
 
 #### M04.8 - Integration Verification
 
-- [ ] Automatic retry lifecycle verification
-- [ ] Dead letter handling verification
-- [ ] Manual retry verification
-- [ ] Concurrent manual retry verification
-- [ ] Retry cycle isolation verification
-- [ ] Historical attempt preservation verification
-- [ ] Regression verification
+- [x] Automatic retry lifecycle and dead letter verification
+- [x] Production environment verification
+- [x] Manual retry and historical attempt preservation
+- [x] Concurrent manual retry verification
+- [x] Invalid message and DLQ verification
+- [x] Stale and future retry cycle verification
+- [x] Manual retry HTTP 404 and 409 verification
+- [x] Final external static code and architecture review
+- [x] README and milestone documentation
+
+Full producer and consumer regression verification remains deferred under M03.8. Infrastructure failure verification remains in M05.
 
 ### M05 - Message Reliability
 
@@ -1246,13 +1311,13 @@ This prevents HTTP request cancellation from directly interrupting post-commit o
 
 **Under Active Development**
 
-**Completed Milestones:** 3 / 7
+**Completed Milestones:** 4 / 7 (functional scope; deferred items remain open)
 
 **M03.8 Status:** M03 functional implementation completed; deferred stabilization and regression verification items remain open.
 
-**Current Milestone:** M04 - Retry & Dead Letter Queue
+**Latest Completed Milestone:** M04 - Retry & Dead Letter Queue
 
-**Current Phase:** M04.6.7 - Code Review
+**Next Milestone:** M05 - Message Reliability (not started)
 
 The producer and consumer implementations are complete within their original functional scope.
 
@@ -1272,8 +1337,9 @@ NotificationHub currently implements:
 - Cycle-aware duplicate processing protection
 - Atomic manual retry state transitions
 - Cooperative graceful shutdown
+- Development-only controlled failure simulation
 
-The retry and dead letter topology has undergone basic verification. An external static code and architecture review has been completed, with minor fixes identified. Build verification, final review closure, failure simulation, and end-to-end verification of the new retry implementation remain pending.
+M04 functional implementation, controlled failure simulation, manual integration verification, and final static review are complete. The final review reported no code blockers for M04 closure. Known reliability risks remain explicitly deferred to M05, and the M03.8 configuration, HTTP request file, and full regression cleanup items remain open.
 
 ### Current Limitations
 
@@ -1297,6 +1363,9 @@ The retry and dead letter topology has undergone basic verification. An external
 - Manual retry does not automatically remove historical dead letter messages.
 - ACK/NACK failure recovery requires further development.
 - Graceful shutdown requires additional failure and timeout testing.
+- Raw exception messages may be stored and exposed through notification attempt details; error sanitization remains planned.
+- HTTP error response formats are not fully consistent.
+- Local configuration and secret management cleanup, HTTP request file cleanup, and full regression verification remain open.
 - Comprehensive automated test coverage is not yet implemented.
 - Authentication, authorization, frontend applications, and containerized deployment are outside the current project scope.
 
