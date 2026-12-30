@@ -5,6 +5,7 @@ using NotificationHub.Core.DTOs.Requests;
 using NotificationHub.Core.DTOs.Responses;
 using NotificationHub.Core.Entities;
 using NotificationHub.Core.Enums;
+using NotificationHub.Core.Exceptions;
 using NotificationHub.Core.Interfaces;
 using NotificationHub.Infrastructure.Persistence;
 using System.ComponentModel.DataAnnotations;
@@ -25,17 +26,20 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
             Subject = request.Subject,
             Content = request.Content,
             Status = NotificationStatus.Pending,
+            CurrentRetryCycle = 0,
             CreatedAt = DateTime.UtcNow,
             CreatedBy = "NotificationHub.API"
         };
 
         context.Notifications.Add(notification);
+
         await context.SaveChangesAsync(cancellationToken);
 
         logger.LogInformation(
-            "Notification {NotificationId} created with status {Status}.",
+            "Notification {NotificationId} created with status {Status}. RetryCycle: {RetryCycle}.",
             notification.Id,
-            notification.Status);
+            notification.Status,
+            notification.CurrentRetryCycle);
 
         var notificationMessage = new NotificationMessage
         {
@@ -44,6 +48,7 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
             Recipient = notification.Recipient,
             Subject = notification.Subject,
             Content = notification.Content,
+            RetryCycle = notification.CurrentRetryCycle,
             RetryCount = 0
         };
 
@@ -52,26 +57,33 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
             cancellationToken);
 
         await context.Notifications
-            .Where(n => n.Id == notification.Id && n.Status == NotificationStatus.Pending)
+            .Where(n =>
+                n.Id == notification.Id &&
+                n.CurrentRetryCycle == notificationMessage.RetryCycle &&
+                n.Status == NotificationStatus.Pending)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(n => n.Status, NotificationStatus.Queued),
                 cancellationToken);
 
-        var currentStatus = await context.Notifications
+        var response = await context.Notifications
             .AsNoTracking()
             .Where(n => n.Id == notification.Id)
-            .Select(n => n.Status)
+            .Select(n => new CreateNotificationResponse
+            {
+                Id = n.Id,
+                Status = n.Status,
+                CurrentRetryCycle = n.CurrentRetryCycle,
+                CreatedAt = n.CreatedAt
+            })
             .SingleAsync(cancellationToken);
 
-        logger.LogInformation("Notification {NotificationId} created with status {Status}.",
-            notification.Id, currentStatus);
+        logger.LogInformation(
+            "Notification creation completed. NotificationId: {NotificationId}, Status: {Status}, RetryCycle: {RetryCycle}.",
+            response.Id,
+            response.Status,
+            response.CurrentRetryCycle);
 
-        return new CreateNotificationResponse
-        {
-            Id = notification.Id,
-            Status = currentStatus,
-            CreatedAt = notification.CreatedAt
-        };
+        return response;
     }
 
     public async Task<List<NotificationResponse>> GetAllAsync(CancellationToken cancellationToken = default)
@@ -86,9 +98,11 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
                 Recipient = n.Recipient,
                 Subject = n.Subject,
                 Status = n.Status,
+                CurrentRetryCycle = n.CurrentRetryCycle,
                 CreatedAt = n.CreatedAt,
                 CreatedBy = n.CreatedBy
-            }).ToListAsync(cancellationToken);
+            })
+            .ToListAsync(cancellationToken);
 
         return notifications;
     }
@@ -106,13 +120,16 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
                 Subject = n.Subject,
                 Content = n.Content,
                 Status = n.Status,
+                CurrentRetryCycle = n.CurrentRetryCycle,
                 CreatedAt = n.CreatedAt,
                 CreatedBy = n.CreatedBy,
                 Attempts = n.Attempts
-                    .OrderBy(a => a.RetryCount)
+                    .OrderBy(a => a.RetryCycle)
+                    .ThenBy(a => a.RetryCount)
                     .Select(a => new NotificationAttemptResponse
                     {
                         Id = a.Id,
+                        RetryCycle = a.RetryCycle,
                         RetryCount = a.RetryCount,
                         IsSuccessful = a.IsSuccessful,
                         StartedAt = a.StartedAt,
@@ -123,6 +140,113 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
                     .ToList()
             })
             .FirstOrDefaultAsync(cancellationToken);
+    }
+
+    public async Task<CreateNotificationResponse?> RetryAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        var notification = await context.Notifications
+            .AsNoTracking()
+            .FirstOrDefaultAsync(n => n.Id == id, cancellationToken);
+
+        if (notification is null)
+        {
+            logger.LogWarning(
+                "Manual retry requested for non-existing notification {NotificationId}.",
+                id);
+
+            return null;
+        }
+
+        if (notification.Status != NotificationStatus.Failed)
+        {
+            throw new NotificationRetryConflictException(
+                "Only failed notifications can be retried.");
+        }
+
+        var nextRetryCycle = checked(notification.CurrentRetryCycle + 1);
+
+        var affectedRows = await context.Notifications
+            .Where(n =>
+                n.Id == id &&
+                n.Status == NotificationStatus.Failed &&
+                n.CurrentRetryCycle == notification.CurrentRetryCycle)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(n => n.Status, NotificationStatus.Pending)
+                .SetProperty(n => n.CurrentRetryCycle, nextRetryCycle),
+                cancellationToken);
+
+        if (affectedRows == 0)
+        {
+            logger.LogWarning(
+                "Manual retry rejected because notification {NotificationId} has already changed.",
+                id);
+
+            throw new NotificationRetryConflictException(
+                "Notification state has changed. Manual retry cannot be started.");
+        }
+
+        logger.LogInformation(
+            "Manual retry cycle started. NotificationId: {NotificationId}, PreviousRetryCycle: {PreviousRetryCycle}, CurrentRetryCycle: {CurrentRetryCycle}.",
+            id,
+            notification.CurrentRetryCycle,
+            nextRetryCycle);
+
+        var notificationMessage = new NotificationMessage
+        {
+            NotificationId = notification.Id,
+            Type = notification.Type,
+            Recipient = notification.Recipient,
+            Subject = notification.Subject,
+            Content = notification.Content,
+            RetryCycle = nextRetryCycle,
+            RetryCount = 0
+        };
+
+        try
+        {
+            await publisher.PublishAsync(
+                notificationMessage,
+                cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Manual retry publish failed. NotificationId: {NotificationId}, RetryCycle: {RetryCycle}.",
+                id,
+                nextRetryCycle);
+
+            throw;
+        }
+
+        await context.Notifications
+            .Where(n =>
+                n.Id == id &&
+                n.CurrentRetryCycle == nextRetryCycle &&
+                n.Status == NotificationStatus.Pending)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(n => n.Status, NotificationStatus.Queued),
+                cancellationToken);
+
+        var response = await context.Notifications
+            .AsNoTracking()
+            .Where(n => n.Id == id)
+            .Select(n => new CreateNotificationResponse
+            {
+                Id = n.Id,
+                Status = n.Status,
+                CurrentRetryCycle = n.CurrentRetryCycle,
+                CreatedAt = n.CreatedAt
+            })
+            .SingleAsync(cancellationToken);
+
+        logger.LogInformation(
+            "Manual retry operation completed. NotificationId: {NotificationId}, Status: {Status}, RetryCycle: {RetryCycle}.",
+            response.Id,
+            response.Status,
+            response.CurrentRetryCycle);
+
+        return response;
     }
 
     #region Validation

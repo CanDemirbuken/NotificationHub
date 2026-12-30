@@ -39,6 +39,11 @@ namespace NotificationHub.Infrastructure.Persistence.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("nvarchar(100)");
 
+                    b.Property<int>("CurrentRetryCycle")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(0);
+
                     b.Property<string>("Recipient")
                         .IsRequired()
                         .HasMaxLength(500)
@@ -94,6 +99,11 @@ namespace NotificationHub.Infrastructure.Persistence.Migrations
                     b.Property<int>("RetryCount")
                         .HasColumnType("int");
 
+                    b.Property<int>("RetryCycle")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(0);
+
                     b.Property<DateTime>("StartedAt")
                         .HasColumnType("datetime2");
 
@@ -101,10 +111,8 @@ namespace NotificationHub.Infrastructure.Persistence.Migrations
 
                     SqlServerKeyBuilderExtensions.IsClustered(b.HasKey("Id"));
 
-                    b.HasIndex("NotificationId", "RetryCount")
+                    b.HasIndex("NotificationId", "RetryCycle", "RetryCount")
                         .IsUnique();
-
-                    SqlServerIndexBuilderExtensions.IsClustered(b.HasIndex("NotificationId", "RetryCount"), false);
 
                     b.ToTable("NotificationAttempts", (string)null);
                 });

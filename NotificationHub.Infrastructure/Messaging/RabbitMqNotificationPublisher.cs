@@ -36,10 +36,11 @@ public sealed class RabbitMqNotificationPublisher(IRabbitMqConnectionManager rab
         );
 
         logger.LogInformation(
-            "Publish operation completed for notification {NotificationId} " +
-            "of type {NotificationType} with routing key {RoutingKey}.",
+            "Publish operation completed. NotificationId: {NotificationId}, NotificationType: {NotificationType}, RetryCycle: {RetryCycle}, RetryCount: {RetryCount}, RoutingKey: {RoutingKey}.",
             message.NotificationId,
             message.Type,
+            message.RetryCycle,
+            message.RetryCount,
             routingKey
         );
     }

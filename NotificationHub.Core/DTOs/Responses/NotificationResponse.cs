@@ -11,4 +11,5 @@ public sealed class NotificationResponse
     public NotificationStatus Status { get; set; }
     public DateTime CreatedAt { get; set; }
     public string CreatedBy { get; set; } = string.Empty;
+    public int CurrentRetryCycle { get; set; }
 }

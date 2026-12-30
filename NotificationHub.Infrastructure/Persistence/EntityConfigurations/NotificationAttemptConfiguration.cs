@@ -51,13 +51,18 @@ namespace NotificationHub.Infrastructure.Persistence.EntityConfigurations
                 .HasForeignKey(n => n.NotificationId)
                 .OnDelete(DeleteBehavior.Restrict);
 
-            builder.HasIndex(n => new
+            builder.HasIndex(na => new
             {
-                n.NotificationId,
-                n.RetryCount
+                na.NotificationId,
+                na.RetryCycle,
+                na.RetryCount
             })
-                .IsUnique()
-                .IsClustered(false);
+            .IsUnique();
+
+            builder.Property(na => na.RetryCycle)
+                .HasColumnType("int")
+                .IsRequired()
+                .HasDefaultValue(0);
         }
     }
 }

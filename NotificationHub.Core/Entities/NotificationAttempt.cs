@@ -11,4 +11,5 @@ public class NotificationAttempt
     public DateTime? CompletedAt { get; set; }
     public string? CompletedBy { get; set; }
     public Notification Notification { get; set; } = null!;
+    public int RetryCycle { get; set; } = 0;
 }

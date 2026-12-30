@@ -23,6 +23,7 @@ public static class DependencyInjection
         services.AddSingleton<RabbitMqTopologyInitializer>();
         services.AddSingleton<IRabbitMqConnectionManager, RabbitMqConnectionManager>();
         services.AddSingleton<INotificationPublisher, RabbitMqNotificationPublisher>();
+        services.AddSingleton<INotificationRetryPublisher, RabbitMqNotificationRetryPublisher>();
 
         services.AddScoped<INotificationService, NotificationService>();
 

@@ -9,4 +9,5 @@ public sealed class NotificationAttemptResponse
     public DateTime StartedAt { get; set; }
     public DateTime? CompletedAt { get; set; }
     public string? CompletedBy { get; set; }
+    public int RetryCycle { get; set; }
 }

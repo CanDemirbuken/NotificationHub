@@ -13,4 +13,5 @@ public class Notification
     public DateTime CreatedAt { get; set; }
     public string CreatedBy { get; set; } = string.Empty;
     public ICollection<NotificationAttempt> Attempts { get; set; } = new List<NotificationAttempt>();
+    public int CurrentRetryCycle { get; set; } = 0;
 }

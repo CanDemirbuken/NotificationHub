@@ -4,5 +4,5 @@ namespace NotificationHub.Core.Interfaces;
 
 public interface INotificationProcessingService
 {
-    Task ProcessAsync(NotificationMessage message, CancellationToken cancellationToken = default);
+    Task<NotificationProcessingResult> ProcessAsync(NotificationMessage message, CancellationToken cancellationToken = default);
 }

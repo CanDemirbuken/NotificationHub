@@ -9,5 +9,6 @@ public class NotificationMessage
     public string Recipient { get; set; } = string.Empty;
     public string? Subject { get; set; }
     public string Content { get; set; } = string.Empty;
+    public int RetryCycle { get; set; }
     public int RetryCount { get; set; }
 }

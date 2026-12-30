@@ -13,4 +13,5 @@ public sealed class NotificationDetailResponse
     public DateTime CreatedAt { get; set; }
     public string CreatedBy { get; set; } = string.Empty;
     public List<NotificationAttemptResponse> Attempts { get; set; } = [];
+    public int CurrentRetryCycle { get; set; }
 }

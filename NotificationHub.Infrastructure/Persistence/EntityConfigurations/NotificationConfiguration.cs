@@ -57,6 +57,10 @@ namespace NotificationHub.Infrastructure.Persistence.EntityConfigurations
                 .HasColumnType("nvarchar(100)")
                 .IsRequired();
 
+            builder.Property(n => n.CurrentRetryCycle)
+                .HasColumnType("int")
+                .IsRequired()
+                .HasDefaultValue(0);
         }
     }
 }
