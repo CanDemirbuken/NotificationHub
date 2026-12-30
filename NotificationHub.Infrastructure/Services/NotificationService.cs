@@ -52,9 +52,11 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
             RetryCount = 0
         };
 
+        using var publishTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
         await publisher.PublishAsync(
             notificationMessage,
-            cancellationToken);
+            publishTokenSource.Token);
 
         await context.Notifications
             .Where(n =>
@@ -63,7 +65,7 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
                 n.Status == NotificationStatus.Pending)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(n => n.Status, NotificationStatus.Queued),
-                cancellationToken);
+                publishTokenSource.Token);
 
         var response = await context.Notifications
             .AsNoTracking()
@@ -202,11 +204,14 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
             RetryCount = 0
         };
 
+        using var publishTokenSource =
+            new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
         try
         {
             await publisher.PublishAsync(
                 notificationMessage,
-                cancellationToken);
+                publishTokenSource.Token);
         }
         catch (Exception ex)
         {
@@ -226,7 +231,7 @@ public sealed class NotificationService(NotificationDbContext context, INotifica
                 n.Status == NotificationStatus.Pending)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(n => n.Status, NotificationStatus.Queued),
-                cancellationToken);
+                publishTokenSource.Token);
 
         var response = await context.Notifications
             .AsNoTracking()
